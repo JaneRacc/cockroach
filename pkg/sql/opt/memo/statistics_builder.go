@@ -9,6 +9,7 @@ import (
 	"context"
 	"math"
 	"reflect"
+	"time"
 
 	"github.com/cockroachdb/cockroach/pkg/geo/geoindex"
 	"github.com/cockroachdb/cockroach/pkg/sql/catalog/colinfo"
@@ -24,6 +25,7 @@ import (
 	"github.com/cockroachdb/cockroach/pkg/sql/stats"
 	"github.com/cockroachdb/cockroach/pkg/sql/types"
 	"github.com/cockroachdb/cockroach/pkg/util/buildutil"
+	"github.com/cockroachdb/cockroach/pkg/util/hlc"
 	"github.com/cockroachdb/cockroach/pkg/util/json"
 	"github.com/cockroachdb/cockroach/pkg/util/log"
 	"github.com/cockroachdb/errors"
@@ -681,6 +683,7 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 	}
 
 	tab := sb.md.Table(tabID)
+	tabMeta := sb.md.TableMeta(tabID)
 	// Create a mapping from table column ordinals to inverted index column
 	// ordinals. This allows us to do a fast lookup while iterating over all
 	// stats from a statistic's column to any associated inverted columns.
@@ -702,9 +705,43 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 	// Make now and annotate the metadata table with it for next time.
 	stats = &props.Statistics{}
 
+	var skippedStatsCreationTimestamp time.Time
+	statsCanaryWindow := tabMeta.StatsCanaryWindow
 	// Find the most recent full statistic. (Stats are ordered with most recent first.)
-	first := GetNextFullStats(0 /* start */, tab, sb.evalCtx.SessionData())
-	if first >= tab.StatisticCount() {
+	var first int
+	sd := sb.evalCtx.SessionData()
+	for first < tab.StatisticCount() {
+		first = GetNextFullStats(first, tab, sd)
+		if first < 0 {
+			break
+		}
+		if statsCanaryWindow > 0 && !sb.evalCtx.UseCanaryStats {
+			nextFullStatsIdx := GetNextFullStats(first+1, tab, sd)
+			if nextFullStatsIdx >= 0 {
+				stat := tab.Statistic(first)
+				// The following, we are getting full statistics for the stable stats,
+				// in contrast to the canary stats. The canary stats is skipped.
+				// If there remains only one full statistics, don't skip.
+				if stat.CreatedAt() == skippedStatsCreationTimestamp && !skippedStatsCreationTimestamp.IsZero() {
+					// We've already seen this canary stat, so skip it.
+					first++
+					continue
+				}
+				createdAtTS := hlc.Timestamp{WallTime: stat.CreatedAt().UnixNano()}
+				// Found a canary stats (defined as creation time within the canary window size). Register the
+				// creation timestamp and move on the next older one.
+				// If there is already a canary stats skipped, we don't skip again.
+				if createdAtTS.AddDuration(statsCanaryWindow).After(hlc.Timestamp{WallTime: time.Now().UnixNano()}) && skippedStatsCreationTimestamp.IsZero() {
+					skippedStatsCreationTimestamp = stat.CreatedAt()
+					first++
+					continue
+				}
+			}
+		}
+		break
+	}
+
+	if first >= tab.StatisticCount() || first < 0 {
 		// No statistics.
 		stats.Available = false
 		stats.RowCount = unknownRowCount
@@ -722,7 +759,7 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 	EachStat:
 		for i := first; i < tab.StatisticCount(); i++ {
 			stat := tab.Statistic(i)
-			if !IsEligibleFullStats(stat, sb.evalCtx.SessionData()) {
+			if !IsEligibleFullStats(stat, sd) {
 				continue
 			}
 			if stat.ColumnCount() > 1 && !sb.evalCtx.SessionData().OptimizerUseMultiColStats {
