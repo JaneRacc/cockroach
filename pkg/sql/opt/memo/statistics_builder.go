@@ -650,20 +650,25 @@ func GetTableStats(md *opt.Metadata, tabID opt.TableID) (*props.Statistics, bool
 	return stats, ok
 }
 
-func IsEligibleFullStats(stat cat.TableStatistic, sd *sessiondata.SessionData) bool {
+func IsEligibleFullStats(
+	stat cat.TableStatistic, sd *sessiondata.SessionData, asOf hlc.Timestamp,
+) bool {
+	createdAtTS := hlc.Timestamp{WallTime: stat.CreatedAt().UnixNano()}
 	if stat.IsPartial() ||
 		stat.IsMerged() && !sd.OptimizerUseMergedPartialStatistics ||
-		stat.IsForecast() && !sd.OptimizerUseForecasts {
+		stat.IsForecast() && !sd.OptimizerUseForecasts || createdAtTS.After(asOf) {
 		return false
 	}
 	return true
 }
 
 // GetNextFullStats returns the index of the next eligible full statistics.
-func GetNextFullStats(start int, tab cat.Table, sd *sessiondata.SessionData) int {
+func GetNextFullStats(
+	start int, tab cat.Table, sd *sessiondata.SessionData, asOf hlc.Timestamp,
+) int {
 	for i := start; i < tab.StatisticCount(); i++ {
 		stat := tab.Statistic(i)
-		if !IsEligibleFullStats(stat, sd) {
+		if !IsEligibleFullStats(stat, sd, asOf) {
 			continue
 		}
 		return i
@@ -707,16 +712,24 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 
 	var skippedStatsCreationTimestamp time.Time
 	statsCanaryWindow := tabMeta.StatsCanaryWindow
+
+	// TODO(janexing): should we use clock.Now() or the StmtTimestamp as
+	// the default? Or avoid this issue by only setting it if the session var
+	// is set?
+	asOfTs := hlc.Timestamp{WallTime: sb.evalCtx.StmtTimestamp.UnixNano()}
+	if asOf := sb.evalCtx.SessionData().StatsAsOf; !asOf.IsEmpty() {
+		asOfTs = asOf
+	}
 	// Find the most recent full statistic. (Stats are ordered with most recent first.)
 	var first int
 	sd := sb.evalCtx.SessionData()
 	for first < tab.StatisticCount() {
-		first = GetNextFullStats(first, tab, sd)
+		first = GetNextFullStats(first, tab, sd, asOfTs)
 		if first < 0 {
 			break
 		}
 		if statsCanaryWindow > 0 && !sb.evalCtx.UseCanaryStats {
-			nextFullStatsIdx := GetNextFullStats(first+1, tab, sd)
+			nextFullStatsIdx := GetNextFullStats(first+1, tab, sd, asOfTs)
 			if nextFullStatsIdx >= 0 {
 				stat := tab.Statistic(first)
 				// The following, we are getting full statistics for the stable stats,
@@ -731,7 +744,7 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 				// Found a canary stats (defined as creation time within the canary window size). Register the
 				// creation timestamp and move on the next older one.
 				// If there is already a canary stats skipped, we don't skip again.
-				if createdAtTS.AddDuration(statsCanaryWindow).After(hlc.Timestamp{WallTime: time.Now().UnixNano()}) && skippedStatsCreationTimestamp.IsZero() {
+				if createdAtTS.AddDuration(statsCanaryWindow).After(asOfTs) && skippedStatsCreationTimestamp.IsZero() {
 					skippedStatsCreationTimestamp = stat.CreatedAt()
 					first++
 					continue
@@ -759,7 +772,7 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 	EachStat:
 		for i := first; i < tab.StatisticCount(); i++ {
 			stat := tab.Statistic(i)
-			if !IsEligibleFullStats(stat, sd) {
+			if !IsEligibleFullStats(stat, sd, asOfTs) {
 				continue
 			}
 			if stat.ColumnCount() > 1 && !sb.evalCtx.SessionData().OptimizerUseMultiColStats {
