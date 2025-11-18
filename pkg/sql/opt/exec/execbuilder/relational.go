@@ -412,14 +412,7 @@ func (b *Builder) maybeAnnotateWithEstimates(node exec.Node, e memo.RelExpr) {
 			tab := b.mem.Metadata().Table(scan.Table)
 			if tab.StatisticCount() > 0 {
 				// The first stat is the most recent full one.
-				var first int
-				for first < tab.StatisticCount() &&
-					(tab.Statistic(first).IsPartial() ||
-						(tab.Statistic(first).IsMerged() && !b.evalCtx.SessionData().OptimizerUseMergedPartialStatistics) ||
-						(tab.Statistic(first).IsForecast() && !b.evalCtx.SessionData().OptimizerUseForecasts)) {
-					first++
-				}
-
+				first := memo.GetNextFullStats(0 /* start */, tab, b.evalCtx.SessionData())
 				if first < tab.StatisticCount() {
 					stat := tab.Statistic(first)
 					val.TableStatsRowCount = stat.RowCount()
