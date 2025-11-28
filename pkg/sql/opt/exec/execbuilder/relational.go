@@ -43,6 +43,7 @@ import (
 	"github.com/cockroachdb/cockroach/pkg/util/encoding"
 	"github.com/cockroachdb/cockroach/pkg/util/errorutil"
 	"github.com/cockroachdb/cockroach/pkg/util/errorutil/unimplemented"
+	"github.com/cockroachdb/cockroach/pkg/util/hlc"
 	"github.com/cockroachdb/cockroach/pkg/util/intsets"
 	"github.com/cockroachdb/cockroach/pkg/util/log"
 	"github.com/cockroachdb/cockroach/pkg/util/timeutil"
@@ -410,9 +411,16 @@ func (b *Builder) maybeAnnotateWithEstimates(node exec.Node, e memo.RelExpr) {
 		}
 		if scan, ok := e.(*memo.ScanExpr); ok {
 			tab := b.mem.Metadata().Table(scan.Table)
+			tabMeta := b.mem.Metadata().TableMeta(scan.Table)
+
+			// TODO: deal with canary stats.
 			if tab.StatisticCount() > 0 {
+				asOfTs := hlc.Timestamp{WallTime: b.evalCtx.StmtTimestamp.UnixNano()}
+				if asOf := b.evalCtx.SessionData().StatsAsOf; !asOf.IsEmpty() {
+					asOfTs = asOf
+				}
 				// The first stat is the most recent full one.
-				first := memo.GetNextFullStats(0 /* start */, tab, b.evalCtx.SessionData())
+				first := memo.GetNextFullStats(0 /* start */, tab, b.evalCtx.SessionData(), asOfTs, false /* inclusive */)
 				if first < tab.StatisticCount() {
 					stat := tab.Statistic(first)
 					val.TableStatsRowCount = stat.RowCount()

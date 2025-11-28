@@ -650,13 +650,16 @@ func GetTableStats(md *opt.Metadata, tabID opt.TableID) (*props.Statistics, bool
 	return stats, ok
 }
 
+// Should be before or eq asOF
 func IsEligibleFullStats(
-	stat cat.TableStatistic, sd *sessiondata.SessionData, asOf hlc.Timestamp,
+	stat cat.TableStatistic, sd *sessiondata.SessionData, asOf hlc.Timestamp, inclusive bool,
 ) bool {
 	createdAtTS := hlc.Timestamp{WallTime: stat.CreatedAt().UnixNano()}
 	if stat.IsPartial() ||
 		stat.IsMerged() && !sd.OptimizerUseMergedPartialStatistics ||
-		stat.IsForecast() && !sd.OptimizerUseForecasts || createdAtTS.After(asOf) {
+		stat.IsForecast() && !sd.OptimizerUseForecasts ||
+		(!inclusive && createdAtTS.After(asOf)) ||
+		(inclusive && (createdAtTS.After(asOf) || createdAtTS.Equal(asOf))) {
 		return false
 	}
 	return true
@@ -664,11 +667,11 @@ func IsEligibleFullStats(
 
 // GetNextFullStats returns the index of the next eligible full statistics.
 func GetNextFullStats(
-	start int, tab cat.Table, sd *sessiondata.SessionData, asOf hlc.Timestamp,
+	start int, tab cat.Table, sd *sessiondata.SessionData, asOf hlc.Timestamp, inclusive bool,
 ) int {
 	for i := start; i < tab.StatisticCount(); i++ {
 		stat := tab.Statistic(i)
-		if !IsEligibleFullStats(stat, sd, asOf) {
+		if !IsEligibleFullStats(stat, sd, asOf, inclusive) {
 			continue
 		}
 		return i
@@ -721,40 +724,24 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 		asOfTs = asOf
 	}
 	// Find the most recent full statistic. (Stats are ordered with most recent first.)
-	var first int
+	// Double check logic here. Think about the case where all stats are created at the same timestamp and canary-stats = false.
 	sd := sb.evalCtx.SessionData()
-	for first < tab.StatisticCount() {
-		first = GetNextFullStats(first, tab, sd, asOfTs)
-		if first < 0 {
-			break
+	first := GetNextFullStats(0 /* start */, tab, sd, asOfTs, false /* inclusive */)
+	if first < tab.StatisticCount() && statsCanaryWindow > 0 && !sb.evalCtx.UseCanaryStats {
+		// Register the current stat
+		stat := tab.Statistic(first)
+		createdAtTS := hlc.Timestamp{WallTime: stat.CreatedAt().UnixNano()}
+		if createdAtTS.AddDuration(statsCanaryWindow).After(asOfTs) && skippedStatsCreationTimestamp.IsZero() {
+			skippedStatsCreationTimestamp = stat.CreatedAt()
 		}
-		if statsCanaryWindow > 0 && !sb.evalCtx.UseCanaryStats {
-			nextFullStatsIdx := GetNextFullStats(first+1, tab, sd, asOfTs)
-			if nextFullStatsIdx >= 0 {
-				stat := tab.Statistic(first)
-				// The following, we are getting full statistics for the stable stats,
-				// in contrast to the canary stats. The canary stats is skipped.
-				// If there remains only one full statistics, don't skip.
-				if stat.CreatedAt() == skippedStatsCreationTimestamp && !skippedStatsCreationTimestamp.IsZero() {
-					// We've already seen this canary stat, so skip it.
-					first++
-					continue
-				}
-				createdAtTS := hlc.Timestamp{WallTime: stat.CreatedAt().UnixNano()}
-				// Found a canary stats (defined as creation time within the canary window size). Register the
-				// creation timestamp and move on the next older one.
-				// If there is already a canary stats skipped, we don't skip again.
-				if createdAtTS.AddDuration(statsCanaryWindow).After(asOfTs) && skippedStatsCreationTimestamp.IsZero() {
-					skippedStatsCreationTimestamp = stat.CreatedAt()
-					first++
-					continue
-				}
-			}
+
+		nextFullStatsIdx := GetNextFullStats(first+1, tab, sb.evalCtx.SessionData(), createdAtTS, true /* inclusive */)
+		if nextFullStatsIdx < tab.StatisticCount() {
+			first = nextFullStatsIdx
 		}
-		break
 	}
 
-	if first >= tab.StatisticCount() || first < 0 {
+	if first >= tab.StatisticCount() {
 		// No statistics.
 		stats.Available = false
 		stats.RowCount = unknownRowCount
@@ -772,7 +759,7 @@ func (sb *statisticsBuilder) makeTableStatistics(tabID opt.TableID) *props.Stati
 	EachStat:
 		for i := first; i < tab.StatisticCount(); i++ {
 			stat := tab.Statistic(i)
-			if !IsEligibleFullStats(stat, sd, asOfTs) {
+			if !IsEligibleFullStats(stat, sd, asOfTs, false /* inclusive */) {
 				continue
 			}
 			if stat.ColumnCount() > 1 && !sb.evalCtx.SessionData().OptimizerUseMultiColStats {
